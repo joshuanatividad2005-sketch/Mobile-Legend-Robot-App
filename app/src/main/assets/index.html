@@ -1,0 +1,1431 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#0a0e15">
+<title>Robot Controller</title>
+<!--
+  Robot Controller 2.0 (Android app screen, loaded by MainActivity in a WebView; also works in Chrome)
+
+  Works from anywhere with internet:
+    Firebase   writes /robot/command {mode, run, left, right, hb, claw}     reads /robot/status {mode, running, state, sensors, dist,
+               lineIsHigh, detected, claw, rssi, ip, lastSeen}
+    Relay      /stream (video)  /listen.pcm (robot microphone)  /talk (phone microphone -> robot speaker)
+               /say?clip= (recorded clip)  /clips (clip list)  /status (relay numbers)       all with ?key=VIEW_KEY
+
+  Layout, top to bottom: link + DATA/CAMERA toggle, text data (or the camera view in the same place), audio bar (listen, talk, clips),
+  mode + STOP, controls (joystick or start/stop, claw) at the bottom.
+-->
+<style>
+  :root{
+    --bg:#0a0e15; --card:#111824; --card2:#172233; --inset:#0c131e; --line:#223047; --text:#e7eefb; --dim:#8a9bb8; --faint:#56657f;
+    --cyan:#5ad1ff; --cyan2:#2f9fd6; --ok:#38d996; --warn:#ffb547; --bad:#ff5468; --violet:#a98bff; --radius:16px;
+    --mono: ui-monospace, "SF Mono", "Roboto Mono", Menlo, Consolas, monospace;
+  }
+  *{box-sizing:border-box; -webkit-tap-highlight-color:transparent}
+  html,body{margin:0; height:100%; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+    overflow:hidden; -webkit-user-select:none; user-select:none}
+  button{font:inherit; color:inherit; border:0; background:none; cursor:pointer; padding:0}
+  svg{display:block}
+  .hidden{display:none !important}
+  #app{display:flex; flex-direction:column; height:100vh; height:100dvh; padding:10px 12px 12px; gap:8px}
+  /* v2.3 order on screen: top bar, camera / data, audio, modes + STOP, controls at the bottom (easy to reach with the thumbs) */
+  .top{order:1} .panel{order:2} .audio{order:3} .modes{order:4} .control{order:5}
+  /* v2.3 order, top to bottom: header, camera / data, audio, modes + STOP, controls (bottom, easy to reach with the thumbs) */
+  .top{order:1} .panel{order:2} .audio{order:3} .modes{order:4} .control{order:5}
+
+  /* 1. top bar */
+  .top{display:flex; align-items:center; gap:10px; flex:0 0 auto}
+  .link{display:flex; align-items:center; gap:9px; min-width:0; flex:1 1 0}
+  .dot{width:10px; height:10px; border-radius:50%; background:var(--bad); flex:0 0 auto; box-shadow:0 0 0 3px rgba(255,84,104,.16)}
+  .dot.ok{background:var(--ok); box-shadow:0 0 0 3px rgba(56,217,150,.18)}
+  .dot.warn{background:var(--warn); box-shadow:0 0 0 3px rgba(255,181,71,.18)}
+  .link b{display:block; font-size:13px; letter-spacing:.1em}
+  .link small{display:block; font-size:11px; color:var(--dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+  .seg{display:flex; background:var(--card); border:1px solid var(--line); border-radius:999px; padding:3px; flex:0 0 auto}
+  .seg button{padding:7px 13px; border-radius:999px; font-size:12px; font-weight:700; letter-spacing:.08em; color:var(--dim); display:flex; align-items:center; gap:6px}
+  .seg button svg{width:14px; height:14px}
+  .seg button.on{background:var(--cyan); color:#05121c}
+  .icon{width:38px; height:38px; border-radius:12px; background:var(--card); border:1px solid var(--line); display:grid; place-items:center; flex:0 0 auto}
+  .icon svg{width:19px; height:19px}
+
+  /* 2. modes + STOP */
+  .modes{display:grid; grid-template-columns:1fr .7fr 1.15fr .8fr auto; gap:5px; background:var(--card); border:1px solid var(--line); border-radius:var(--radius); padding:5px; flex:0 0 auto}
+  .modes .m{padding:10px 2px; border-radius:11px; font-size:11.5px; font-weight:700; letter-spacing:.03em; color:var(--dim); white-space:nowrap}
+  .modes .m.on{background:var(--card2); color:var(--text); box-shadow:inset 0 0 0 1px var(--cyan2)}
+  .modes .m.on::before{content:""; display:inline-block; width:5px; height:5px; border-radius:50%; background:var(--cyan); margin-right:4px; vertical-align:2px}
+  .estop{background:var(--bad); color:#fff; font-weight:800; font-size:12px; letter-spacing:.1em; padding:0 14px; border-radius:11px; box-shadow:0 4px 14px rgba(255,84,104,.3)}
+  .estop:active,.pill:active,.bigbtn:active,.chip:active{transform:scale(.97)}
+
+  /* 3. controls */
+  .control{flex:1 1 0; min-height:0; background:var(--card); border:1px solid var(--line); border-radius:var(--radius); padding:14px 12px;
+    display:grid; grid-template-columns:auto 1fr; gap:14px; align-items:center}
+  .joywrap{display:flex; flex-direction:column; align-items:center; gap:6px}
+  .joy{--joy:clamp(140px, min(50vw, 30vh), 230px); position:relative; width:var(--joy); height:var(--joy); border-radius:50%; touch-action:none;
+    background:radial-gradient(circle, #18263a 0 55%, #121c2b 56% 100%); border:1px solid var(--line)}
+  .joy::before,.joy::after{content:""; position:absolute; background:var(--line)}
+  .joy::before{left:50%; top:12%; bottom:12%; width:1px}
+  .joy::after{top:50%; left:12%; right:12%; height:1px}
+  .joy .arrow{position:absolute; color:var(--faint); font-size:10px; font-weight:700; letter-spacing:.05em}
+  .knob{position:absolute; left:50%; top:50%; width:calc(var(--joy) * .36); height:calc(var(--joy) * .36); transform-origin:center; translate:-50% -50%; border-radius:50%; z-index:1;
+    background:radial-gradient(circle at 35% 30%, #86e3ff, var(--cyan2)); box-shadow:0 6px 18px rgba(47,159,214,.45), inset 0 -3px 6px rgba(0,0,0,.25); transition:transform .15s ease-out}
+  .joy.active .knob{transition:none}
+  .readout{font-family:var(--mono); font-size:11px; color:var(--dim)}
+  .readout b{color:var(--text)}
+  .bigbtn{width:clamp(130px, min(46vw, 28vh), 210px); height:clamp(130px, min(46vw, 28vh), 210px); border-radius:50%; display:grid; place-items:center; text-align:center; font-weight:800; letter-spacing:.08em; font-size:17px; line-height:1.3;
+    background:radial-gradient(circle at 35% 30%, #4ff0b0, #1f9e6c); color:#03140d; box-shadow:0 8px 26px rgba(56,217,150,.33)}
+  .bigbtn small{display:block; font-size:10px; font-weight:700; opacity:.75; letter-spacing:.1em}
+  .bigbtn.running{background:radial-gradient(circle at 35% 30%, #ff8a98, #d83248); color:#fff; box-shadow:0 8px 26px rgba(255,84,104,.36)}
+  .side{display:flex; flex-direction:column; gap:12px; min-width:0}
+  .lbl{display:flex; justify-content:space-between; align-items:baseline; font-size:11px; color:var(--faint); font-weight:700; letter-spacing:.1em}
+  .lbl b{font-family:var(--mono); color:var(--text); font-size:12px; letter-spacing:0}
+  input[type=range]{width:100%; accent-color:var(--cyan); margin:0; height:32px}
+  .row2{display:grid; grid-template-columns:1fr 1fr; gap:6px}
+  .chip{padding:13px 4px; border-radius:11px; background:var(--card2); border:1px solid var(--line); font-size:12px; font-weight:700; letter-spacing:.06em; text-align:center}
+  .chip.on{border-color:var(--cyan2); color:var(--cyan)}
+  .note{font-size:11px; color:var(--warn); font-weight:600; min-height:14px}
+  .autoinfo{font-size:12px; color:var(--dim); line-height:1.5}
+  .autoinfo b{color:var(--text); font-family:var(--mono)}
+
+  /* 4. audio bar */
+  .audio{display:grid; grid-template-columns:1fr 1fr 1fr; gap:6px; flex:0 0 auto}
+  .pill{display:flex; align-items:center; justify-content:center; gap:8px; height:44px; border-radius:13px; background:var(--card); border:1px solid var(--line);
+    font-size:12px; font-weight:800; letter-spacing:.07em; color:var(--dim); position:relative; overflow:hidden}
+  .pill svg{width:17px; height:17px; flex:0 0 auto}
+  .pill .lv{position:absolute; left:0; bottom:0; height:3px; width:0; background:currentColor; opacity:.8; transition:width .1s}
+  .pill.on{color:var(--cyan); border-color:var(--cyan2); background:#0f2131}
+  .pill.talk.on{color:#fff; background:linear-gradient(135deg,#ff5468,#c02840); border-color:#ff5468; animation:talkglow 1.4s ease-in-out infinite}
+  @keyframes talkglow{50%{box-shadow:0 0 0 4px rgba(255,84,104,.18)}}
+  .pill.busy{color:var(--warn)}
+
+  /* 5. data panel / camera */
+  .panel{flex:0 0 auto; height:clamp(170px, 33vh, 300px); position:relative}
+  #viewData{height:100%; overflow-y:auto; display:grid; grid-template-columns:1fr 1fr; gap:8px; align-content:start; padding-bottom:6px; -webkit-overflow-scrolling:touch}
+  .card{background:var(--card); border:1px solid var(--line); border-radius:var(--radius); padding:12px 13px; min-width:0}
+  .card h3{margin:0 0 8px; font-size:11px; letter-spacing:.12em; color:var(--faint); font-weight:700; display:flex; justify-content:space-between; align-items:center}
+  .card h3 span{letter-spacing:.04em; font-weight:600; color:var(--dim); text-transform:none}
+  .wide{grid-column:1 / -1}
+  .summary{font-size:14px; line-height:1.55; color:var(--text)}
+  .summary em{font-style:normal; color:var(--cyan)}
+  .summary .w{color:var(--warn)} .summary .x{color:var(--bad)}
+  .dist{display:flex; align-items:flex-end; justify-content:space-between; gap:10px}
+  .num{font-family:var(--mono); font-size:40px; font-weight:700; line-height:1}
+  .num small{font-size:15px; color:var(--dim); margin-left:4px}
+  .badge{font-size:10.5px; font-weight:800; letter-spacing:.1em; padding:6px 10px; border-radius:999px; background:#1b2636; color:var(--dim); white-space:nowrap}
+  .badge.ok{background:rgba(56,217,150,.14); color:var(--ok)}
+  .badge.bad{background:rgba(255,84,104,.16); color:var(--bad)}
+  .badge.warn{background:rgba(255,181,71,.15); color:var(--warn)}
+  .card.alert{border-color:rgba(255,84,104,.65); box-shadow:0 0 0 1px rgba(255,84,104,.3), 0 0 22px rgba(255,84,104,.14); animation:pulse 1s ease-in-out infinite}
+  @keyframes pulse{50%{box-shadow:0 0 0 1px rgba(255,84,104,.12), 0 0 6px rgba(255,84,104,.06)}}
+  .bar{height:8px; border-radius:99px; background:var(--inset); margin-top:10px; overflow:hidden; position:relative}
+  .bar i{display:block; height:100%; width:0; border-radius:99px; background:var(--ok); transition:width .25s, background .25s}
+  .bar .mark{position:absolute; top:0; bottom:0; width:2px; background:var(--warn); opacity:.85}
+  .hint{font-size:11px; color:var(--faint); margin-top:7px; line-height:1.4}
+  .sensors{display:grid; grid-template-columns:repeat(5,1fr); gap:6px}
+  .sensor{border-radius:11px; background:var(--inset); border:1.5px solid var(--line); padding:7px 2px 6px; text-align:center; transition:.12s}
+  .sensor .k{font-size:10px; color:var(--dim); font-weight:800; letter-spacing:.06em}
+  .sensor .v{font-family:var(--mono); font-size:13px; font-weight:800; margin:3px 0 1px}
+  .sensor .s{font-size:9.5px; color:var(--faint); font-weight:600}
+  .sensor.on{background:rgba(90,209,255,.14); border-color:var(--cyan); box-shadow:0 0 12px rgba(90,209,255,.25)}
+  .sensor.on .v,.sensor.on .k{color:var(--cyan)}
+  .sensor.on .s{color:#bfeeff}
+  .sensor.na{opacity:.45; border-style:dashed}
+  .pattern{display:flex; justify-content:space-between; align-items:center; margin-top:9px; font-size:12px; color:var(--dim)}
+  .pattern b{font-family:var(--mono); color:var(--text); letter-spacing:.2em}
+  .kv{display:flex; justify-content:space-between; gap:10px; font-size:13px; padding:4px 0; border-bottom:1px solid rgba(34,48,71,.55)}
+  .kv:last-child{border-bottom:0}
+  .kv span{color:var(--dim); white-space:nowrap}
+  .kv b{font-family:var(--mono); font-weight:600; text-align:right; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  .kv b.ok{color:var(--ok)} .kv b.bad{color:var(--bad)} .kv b.warn{color:var(--warn)}
+  .scan{display:flex; gap:7px}
+  .scan div{flex:1; background:var(--inset); border-radius:10px; padding:8px 4px; text-align:center}
+  .scan div.best{box-shadow:inset 0 0 0 1px var(--ok)}
+  .scan span{display:block; font-size:10px; color:var(--dim); font-weight:700; letter-spacing:.08em}
+  .scan b{font-family:var(--mono); font-size:18px}
+  .clawvis{display:flex; align-items:center; gap:10px}
+  .clawvis b{font-family:var(--mono); font-size:22px}
+  .clawvis small{display:block; font-size:11px; color:var(--dim)}
+  .log{font-family:var(--mono); font-size:11.5px; line-height:1.55; max-height:190px; overflow-y:auto}
+  .log div{display:flex; gap:8px; color:var(--dim)}
+  .log div time{color:var(--faint); flex:0 0 auto}
+  .log div.b span{color:var(--bad)} .log div.w span{color:var(--warn)} .log div.g span{color:var(--ok)} .log div.c span{color:var(--cyan)}
+
+  #viewCam{position:absolute; inset:0; border-radius:var(--radius); overflow:hidden; background:#000; border:1px solid var(--line)}
+  #camImg{width:100%; height:100%; object-fit:contain; display:block}
+  #camImg.rot{transform:rotate(180deg)}
+  .hud{position:absolute; left:0; right:0; top:0; display:flex; justify-content:space-between; align-items:flex-start; padding:10px; pointer-events:none; background:linear-gradient(rgba(0,0,0,.6), transparent)}
+  .hud .d{font-family:var(--mono); font-size:22px; font-weight:700; text-shadow:0 1px 4px #000}
+  .hud .d small{font-size:12px; color:#cfe3ff}
+  .hud .st{font-size:11px; font-weight:700; letter-spacing:.08em; text-align:right; text-shadow:0 1px 4px #000; color:#dbe8ff; line-height:1.5}
+  .hud .badge{margin-top:5px; display:inline-block}
+  .hudbot{position:absolute; left:0; right:0; bottom:0; display:flex; justify-content:space-between; align-items:flex-end; padding:9px 10px; pointer-events:none; background:linear-gradient(transparent, rgba(0,0,0,.55))}
+  .hudline{display:flex; gap:4px; padding:5px 7px; border-radius:9px; background:rgba(0,0,0,.45)}
+  .hudline i{width:15px; height:8px; border-radius:3px; border:1px solid rgba(255,255,255,.45)}
+  .hudline i.on{background:var(--cyan); border-color:var(--cyan)}
+  .hudtags{display:flex; gap:5px}
+  .tag{font-size:10px; font-weight:800; letter-spacing:.08em; padding:4px 7px; border-radius:7px; background:rgba(0,0,0,.5); color:#cfe3ff}
+  .tag.red{background:rgba(255,84,104,.85); color:#fff} .tag.cy{background:rgba(47,159,214,.85); color:#fff}
+  .cammsg{position:absolute; inset:0; display:grid; place-items:center; text-align:center; padding:24px; color:var(--dim); font-size:13px; line-height:1.5}
+  .cammsg b{color:var(--text)}
+  .cammsg button{margin-top:10px; padding:9px 14px; border-radius:10px; background:var(--card2); border:1px solid var(--line); color:var(--text); font-weight:600}
+
+  /* sheets */
+  .sheet{position:fixed; inset:0; background:rgba(4,7,12,.72); display:flex; align-items:flex-end; z-index:20}
+  .sheet .box{width:100%; max-height:92vh; overflow-y:auto; background:var(--card); border-top:1px solid var(--line); border-radius:22px 22px 0 0;
+    padding:18px 16px calc(18px + env(safe-area-inset-bottom)); -webkit-user-select:text; user-select:text}
+  .sheet h2{margin:0 0 4px; font-size:17px}
+  .sheet .sub{font-size:12px; color:var(--dim); margin-bottom:14px; line-height:1.5}
+  .field{margin-bottom:13px}
+  .field label{display:block; font-size:12px; color:var(--dim); margin-bottom:6px; font-weight:600}
+  .field input[type=text],.field input[type=number],.field input[type=password]{width:100%; padding:11px 12px; border-radius:11px; border:1px solid var(--line);
+    background:var(--inset); color:var(--text); font:14px var(--mono)}
+  .field .fnote{font-size:11px; color:var(--faint); margin-top:5px; line-height:1.45}
+  .keyrow{display:flex; gap:6px} .keyrow input{flex:1}
+  .keyrow button{padding:0 12px; border-radius:11px; background:var(--card2); border:1px solid var(--line); font-size:12px; font-weight:700; color:var(--dim)}
+  .check{display:flex; align-items:center; gap:10px; font-size:13px; margin-bottom:11px}
+  .check input{width:18px; height:18px; accent-color:var(--cyan)}
+  .row{display:flex; gap:8px}
+  .row button{flex:1; padding:12px; border-radius:12px; font-weight:700; background:var(--card2); border:1px solid var(--line)}
+  .row button.primary{background:var(--cyan); color:#05121c; border-color:var(--cyan)}
+  .seg.full{width:100%} .seg.full button{flex:1; justify-content:center}
+  #testOut{font-size:12px; margin:10px 0 0; color:var(--dim); min-height:16px; line-height:1.5; white-space:pre-line}
+  .ver{font-size:11px; color:var(--faint); text-align:center; margin-top:12px}
+  .adv{margin:4px 0 14px; border:1px solid var(--line); border-radius:12px; padding:10px 12px}
+  .adv summary{font-size:13px; font-weight:700; color:var(--dim); cursor:pointer; outline:none}
+  .adv[open] summary{margin-bottom:12px}
+  .clips{display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin-bottom:12px}
+  .clips button{padding:14px 6px; border-radius:12px; background:var(--card2); border:1px solid var(--line); font-weight:700; font-size:13px; word-break:break-word}
+  .clips button:active{border-color:var(--violet); color:var(--violet)}
+  .empty{font-size:13px; color:var(--dim); line-height:1.55; padding:8px 0 14px}
+
+  #toast{position:fixed; left:50%; top:62px; transform:translateX(-50%) translateY(-20px); opacity:0; background:#1c2638; border:1px solid var(--line);
+    color:var(--text); padding:10px 14px; border-radius:12px; font-size:13px; transition:.25s; z-index:30; max-width:90vw; text-align:center; pointer-events:none}
+  #toast.show{opacity:1; transform:translateX(-50%) translateY(0)}
+
+  @media (max-height:700px){ .num{font-size:34px} .pill{height:40px} .chip{padding:10px 4px} .side{gap:8px} }
+  @media (max-width:360px){ .seg button{padding:7px 10px} .seg button svg{display:none} }
+</style>
+</head>
+<body>
+<div id="app">
+
+  <!-- 1. TOPMOST: link status, DATA / CAMERA toggle, settings -->
+  <header class="top">
+    <div class="link">
+      <span class="dot" id="linkDot"></span>
+      <div style="min-width:0"><b>ROBOT</b><small id="linkText">connecting…</small></div>
+    </div>
+    <div class="seg" id="viewSeg">
+      <button data-view="data"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 6h16M4 12h10M4 18h13"/></svg>DATA</button>
+      <button data-view="cam" class="on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><path d="M3 7h3l2-3h8l2 3h3v13H3z"/><circle cx="12" cy="13" r="4"/></svg>CAMERA</button>
+    </div>
+    <button class="icon" id="btnGame" aria-label="Game mode" title="Game mode (landscape)">
+      <svg viewBox="0 0 24 24" fill="none" stroke="#a98bff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 11h4M8 9v4M15 12h.01M18 10h.01"/><path d="M17.3 5H6.7a4 4 0 0 0-3.96 3.43l-.85 6A3 3 0 0 0 4.86 18h.27a3 3 0 0 0 2.4-1.2L9 15h6l1.47 1.8a3 3 0 0 0 2.4 1.2h.27a3 3 0 0 0 2.97-3.57l-.85-6A4 4 0 0 0 17.3 5z"/></svg>
+    </button>
+    <button class="icon" id="btnSettings" aria-label="Settings">
+      <svg viewBox="0 0 24 24" fill="none" stroke="#8a9bb8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h0a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h0a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v0a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+    </button>
+  </header>
+
+  <!-- 2. MODE + STOP -->
+  <nav class="modes" id="modes">
+    <button class="m" data-mode="manual">MANUAL</button>
+    <button class="m" data-mode="line">LINE</button>
+    <button class="m" data-mode="obstacle">OBSTACLE</button>
+    <button class="m" data-mode="grab">GRAB</button>
+    <button class="estop" id="btnStop">STOP</button>
+  </nav>
+
+  <!-- 3. CONTROLS (middle) -->
+  <section class="control" id="control">
+    <div class="joywrap" id="ctlManual">
+      <div class="joy" id="joy">
+        <span class="arrow" style="top:6px;left:50%;transform:translateX(-50%)">FWD</span>
+        <span class="arrow" style="bottom:6px;left:50%;transform:translateX(-50%)">REV</span>
+        <div class="knob" id="knob"></div>
+      </div>
+      <div class="readout">L <b id="outL">0</b> · R <b id="outR">0</b></div>
+    </div>
+    <div class="joywrap hidden" id="ctlAuto">
+      <button class="bigbtn" id="btnRun"><span id="runText">START<small>LINE FOLLOW</small></span></button>
+    </div>
+
+    <div class="side">
+      <div id="speedBox">
+        <div class="lbl">SPEED <b id="speedVal">100%</b></div>
+        <input type="range" id="speed" min="20" max="100" step="5" value="100">
+      </div>
+      <div class="autoinfo hidden" id="autoInfo">State <b id="autoState">--</b><br>Running <b id="autoRun">--</b></div>
+      <div>
+        <div class="lbl">CLAW <b id="clawVal">--</b></div>
+        <input type="range" id="claw" min="0" max="100" step="5" value="0">
+      </div>
+      <div class="row2">
+        <button class="chip" id="clawOpen">OPEN</button>
+        <button class="chip" id="clawClose">CLOSE</button>
+      </div>
+      <div class="note" id="ctlNote"></div>
+    </div>
+  </section>
+
+  <!-- 4. AUDIO: robot microphone, phone microphone (talk), recorded clips -->
+  <section class="audio">
+    <button class="pill" id="btnListen" aria-label="Listen to the robot">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H2v6h4l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/></svg>
+      <span id="listenText">LISTEN</span><i class="lv" id="listenLv"></i>
+    </button>
+    <button class="pill talk" id="btnTalk" aria-label="Phone microphone on or off">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5"/></svg>
+      <span id="talkText">MIC OFF</span><i class="lv" id="talkLv"></i>
+    </button>
+    <button class="pill" id="btnClips" aria-label="Recorded clips">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+      <span>CLIPS</span>
+    </button>
+  </section>
+
+  <!-- 5. TEXT DATA (or the camera in the same place) -->
+  <section class="panel">
+    <div id="viewData" class="hidden">
+      <div class="card wide">
+        <h3>RIGHT NOW <span id="ageText"></span></h3>
+        <div class="summary" id="summary">Connecting to the robot…</div>
+      </div>
+
+      <div class="card wide" id="distCard">
+        <h3>ULTRASONIC · FRONT <span id="detText"></span></h3>
+        <div class="dist">
+          <div class="num" id="distNum">--<small>cm</small></div>
+          <span class="badge" id="distBadge">NO DATA</span>
+        </div>
+        <div class="bar"><i id="distBar"></i><span class="mark" id="distMark"></span></div>
+        <div class="hint" id="distHint">Waiting for the robot…</div>
+      </div>
+
+      <div class="card wide">
+        <h3>LINE SENSORS <span id="polText">pin level · what it means</span></h3>
+        <div class="sensors" id="sensors">
+          <div class="sensor" data-k="fl"><div class="k">FL</div><div class="v">--</div><div class="s">--</div></div>
+          <div class="sensor" data-k="l"><div class="k">L</div><div class="v">--</div><div class="s">--</div></div>
+          <div class="sensor" data-k="c"><div class="k">C</div><div class="v">--</div><div class="s">--</div></div>
+          <div class="sensor" data-k="r"><div class="k">R</div><div class="v">--</div><div class="s">--</div></div>
+          <div class="sensor" data-k="fr"><div class="k">FR</div><div class="v">--</div><div class="s">--</div></div>
+        </div>
+        <div class="pattern"><span id="patText">--</span><b id="patBits">-----</b></div>
+      </div>
+
+      <div class="card">
+        <h3>SERVO SCAN</h3>
+        <div class="scan">
+          <div id="scanL"><span>LEFT</span><b id="scanLv">--</b></div>
+          <div id="scanR"><span>RIGHT</span><b id="scanRv">--</b></div>
+        </div>
+      </div>
+      <div class="card">
+        <h3>CLAW</h3>
+        <div class="clawvis"><b id="clawNow">--</b><div><small id="clawWord">--</small></div></div>
+        <div class="bar" style="margin-top:8px"><i id="clawBar" style="background:var(--violet)"></i></div>
+      </div>
+
+      <div class="card wide">
+        <h3>ROBOT</h3>
+        <div class="kv"><span>Mode</span><b id="kMode">--</b></div>
+        <div class="kv"><span>State</span><b id="kState">--</b></div>
+        <div class="kv"><span>Running</span><b id="kRun">--</b></div>
+        <div class="kv"><span>Wheels (app command)</span><b id="kWheels">0 / 0</b></div>
+        <div class="kv"><span>Wi-Fi</span><b id="kRssi">--</b></div>
+        <div class="kv"><span>Robot IP</span><b id="kIp">--</b></div>
+        <div class="kv"><span>Last update</span><b id="kSeen">--</b></div>
+      </div>
+
+      <div class="card wide">
+        <h3>CONNECTIONS</h3>
+        <div class="kv"><span>Robot control (Firebase)</span><b id="cDb">--</b></div>
+        <div class="kv"><span>Video relay</span><b id="cVideo">--</b></div>
+        <div class="kv"><span>Robot microphone</span><b id="cMic">--</b></div>
+        <div class="kv"><span>Your microphone</span><b id="cTalk">off</b></div>
+        <div class="kv"><span>Robot clips</span><b id="cClips">--</b></div>
+      </div>
+
+      <div class="card wide">
+        <h3>EVENTS <span>newest first</span></h3>
+        <div class="log" id="log"></div>
+      </div>
+    </div>
+
+    <div id="viewCam">
+      <img id="camImg" alt="">
+      <div class="hud">
+        <div><div class="d" id="hudDist">-- <small>cm</small></div><span class="badge" id="hudBadge">NO DATA</span></div>
+        <div class="st"><div id="hudMode">--</div><div id="hudState" style="opacity:.8">--</div><div id="hudClaw" style="opacity:.8">--</div></div>
+      </div>
+      <div class="hudbot">
+        <div class="hudline" id="hudLine"><i data-k="fl"></i><i data-k="l"></i><i data-k="c"></i><i data-k="r"></i><i data-k="fr"></i></div>
+        <div class="hudtags"><span class="tag cy hidden" id="tagListen">LISTENING</span><span class="tag red hidden" id="tagTalk">MIC ON</span></div>
+      </div>
+      <div class="cammsg" id="camMsg"></div>
+    </div>
+  </section>
+</div>
+
+<!-- settings -->
+<div class="sheet hidden" id="settings">
+  <div class="box">
+    <h2 id="setTitle">Settings</h2>
+    <div class="sub" id="setSub">Saved on this phone.</div>
+
+    <div class="field">
+      <label>Video from</label>
+      <div class="seg full" id="sCamSrc"><button data-v="relay">RELAY (ANYWHERE)</button><button data-v="local">SAME WI-FI</button></div>
+    </div>
+    <div class="field hidden" id="fCamIp">
+      <label for="sCamIp">Camera board IP</label>
+      <input type="text" id="sCamIp" placeholder="e.g. 192.168.1.50" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <div class="fnote">Shown on the camera board's Serial Monitor. Faster picture, but only on the same Wi-Fi as the robot.</div>
+    </div>
+    <label class="check"><input type="checkbox" id="sRot"> Rotate camera picture 180°</label>
+    <div class="field">
+      <label for="sDetect">"Object detected" below (cm)</label>
+      <input type="number" id="sDetect" min="5" max="200" step="1">
+    </div>
+    <details class="adv">
+      <summary>Advanced (already set up, no need to change)</summary>
+    <div class="field">
+      <label for="sKey">Robot key (VIEW_KEY)</label>
+      <div class="keyrow"><input type="password" id="sKey" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="the VIEW_KEY from Render"><button id="btnShowKey">SHOW</button></div>
+      <div class="fnote">Built into the app. Only change it if you changed VIEW_KEY on Render. Empty = built-in key.</div>
+    </div>
+    <div class="field">
+      <label for="sRelay">Relay server</label>
+      <input type="text" id="sRelay" autocomplete="off" autocapitalize="off" spellcheck="false">
+    </div>
+    <div class="field">
+      <label for="sHost">Firebase database</label>
+      <input type="text" id="sHost" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <div class="fnote">Same as DB_HOST in the robot sketch, without https://</div>
+    </div>
+    <div class="field">
+      <label for="sAuth">Database auth token (optional)</label>
+      <input type="password" id="sAuth" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="empty if the /robot rules are open">
+    </div>
+
+    </details>
+    <div class="row"><button id="btnTest">Test connections</button></div>
+    <div id="testOut"></div>
+    <div class="row" style="margin-top:14px">
+      <button id="btnCancel">Close</button>
+      <button id="btnSave" class="primary">Save</button>
+    </div>
+    <div class="ver">Robot Controller 2.6</div>
+  </div>
+</div>
+
+<!-- clips -->
+<div class="sheet hidden" id="clipsSheet">
+  <div class="box">
+    <h2>Recorded clips</h2>
+    <div class="sub">Tap one to play it on the robot's speaker. These are the WAV files in the robot's microSD card, folder /clips.</div>
+    <div class="clips" id="clipList"></div>
+    <div class="empty hidden" id="clipEmpty"></div>
+    <div class="row"><button id="btnClipRefresh">Refresh</button><button id="btnClipClose" class="primary">Close</button></div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+"use strict";
+// =====================================================================
+//  BUILT-IN SETTINGS: the app works straight after installing, nothing to type.
+//  DEFAULT_VIEW_KEY = the VIEW_KEY on Render. If you change it on Render, change it here too and build again.
+//  Keep the GitHub repository PRIVATE: anyone who can read this file can watch and talk through the robot.
+// =====================================================================
+const DEFAULT_VIEW_KEY = "sobrangmahalkita";
+const KEY = "robotController.v4";            // v3: settings saved by older versions are ignored (they could hold an empty or wrong key)
+const DEFAULTS = {
+  host: "joshua-robot-car-default-rtdb.asia-southeast1.firebasedatabase.app",
+  auth: "",
+  relay: "https://robot-relay-nv36.onrender.com",
+  viewKey: DEFAULT_VIEW_KEY,
+  camSource: "relay",       // "relay" (works anywhere) | "local" (same Wi-Fi)
+  camIp: "",
+  camRotate: false,
+  detectCm: 30,
+  speedPct: 100,
+  view: "cam",
+  setupDone: false
+};
+let cfg = loadCfg();
+function loadCfg() {
+  let c = {};
+  try { c = JSON.parse(localStorage.getItem(KEY) || "null"); } catch (e) {}
+  if (!c) c = {};
+  const out = Object.assign({}, DEFAULTS);
+  for (const k in c) if (c[k] !== undefined && c[k] !== null) out[k] = c[k];
+  if (!out.viewKey) out.viewKey = DEFAULT_VIEW_KEY;
+  if (!out.relay) out.relay = DEFAULTS.relay;
+  return out;
+}
+function saveCfg() { try { localStorage.setItem(KEY, JSON.stringify(cfg)); } catch (e) {} }
+
+const $ = (s) => document.querySelector(s);
+const $$ = (s) => Array.from(document.querySelectorAll(s));
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const STATUS_ONLINE_MS = 4000;
+const DEAD = 0.12;
+const SEND_GAP_MS = 80;
+const HEARTBEAT_MS = 400;          // while driving: resend every 0.4 s (the robot stops after 1.5 s of silence)
+const BLANK = "data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==";
+const AUDIO_RATE = 8000;           // must match the relay / camera board
+
+function toast(msg, ms) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => t.classList.remove("show"), ms || 2600);
+}
+function buzz(ms) { try { if (navigator.vibrate) navigator.vibrate(ms || 15); } catch (e) {} }
+function escapeHtml(s) { return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+
+// ---------- event log ----------
+const events = [];
+function logEvent(text, kind) {
+  const d = new Date();
+  const t = String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0") + ":" + String(d.getSeconds()).padStart(2, "0");
+  events.unshift({ t, text, kind: kind || "" });
+  if (events.length > 60) events.pop();
+  const el = $("#log");
+  el.innerHTML = events.map((e) => '<div class="' + e.kind + '"><time>' + e.t + "</time><span>" + escapeHtml(e.text) + "</span></div>").join("");
+}
+
+// =====================================================================
+//  FIREBASE (REST): commands + robot status
+// =====================================================================
+function dbUrl(path) {
+  const host = String(cfg.host || "").trim().replace(/^https?:\/\//, "").replace(/\/+$/, "");
+  let u = "https://" + host + path + ".json";
+  if (cfg.auth) u += "?auth=" + encodeURIComponent(cfg.auth);
+  return u;
+}
+let cmdOkAt = 0, cmdFailAt = 0;
+async function fbPatch(path, obj, keepalive) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 5000);
+  try {
+    const r = await fetch(dbUrl(path), { method: "PATCH", body: JSON.stringify(obj), cache: "no-store",
+      headers: { "Content-Type": "application/json" }, signal: ctl.signal, keepalive: !!keepalive });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    cmdOkAt = Date.now();
+    return true;
+  } catch (e) { cmdFailAt = Date.now(); throw e; }
+  finally { clearTimeout(timer); }
+}
+async function fbGet(path) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 6000);
+  try {
+    const r = await fetch(dbUrl(path), { cache: "no-store", signal: ctl.signal });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    return await r.json();
+  } finally { clearTimeout(timer); }
+}
+
+const cmd = { mode: "manual", run: false, left: 0, right: 0, claw: null };
+function sendCommand(obj, label) {
+  Object.assign(cmd, obj);
+  return fbPatch("/robot/command", obj).catch((e) => {
+    toast((label || "Command") + " not sent: " + (e.name === "AbortError" ? "timeout" : e.message) + ". Check the internet.");
+    logEvent((label || "Command") + " failed to send", "b");
+  });
+}
+
+// drive: newest value only, one request at a time, heartbeat while the wheels turn
+let pendingDrive = null, driveBusy = false, sentL = 0, sentR = 0, lastDriveSentAt = 0, forceDrive = false;
+function setDrive(l, r) { pendingDrive = [l, r]; pumpDrive(); }
+async function pumpDrive() {
+  if (driveBusy || !pendingDrive) return;
+  const [l, r] = pendingDrive;
+  pendingDrive = null;
+  if (l === sentL && r === sentR && !forceDrive) return;
+  forceDrive = false;
+  driveBusy = true;
+  let ok = false;
+  try {
+    await fbPatch("/robot/command", { left: l, right: r, hb: Date.now() % 1000000000 });
+    ok = true; sentL = l; sentR = r; lastDriveSentAt = Date.now();
+  } catch (e) { if (!pendingDrive) pendingDrive = [l, r]; }
+  driveBusy = false;
+  setTimeout(pumpDrive, ok ? SEND_GAP_MS : 600);
+}
+setInterval(() => {                                   // heartbeat: keep the robot sure that the app is still there
+  if (cmd.mode === "manual" && joyActive && (sentL !== 0 || sentR !== 0) && Date.now() - lastDriveSentAt > HEARTBEAT_MS && !driveBusy) {
+    forceDrive = true;
+    setDrive(cmd.left, cmd.right);
+  }
+}, 100);
+
+// claw: newest value only
+let pendingClaw = null, clawBusy = false, clawSent = null;
+function setClaw(v) { pendingClaw = v; pumpClaw(); }
+async function pumpClaw() {
+  if (clawBusy || pendingClaw === null) return;
+  const v = pendingClaw;
+  pendingClaw = null;
+  if (v === clawSent) return;
+  clawBusy = true;
+  let ok = false;
+  try { await fbPatch("/robot/command", { claw: v }); clawSent = v; cmd.claw = v; ok = true; }
+  catch (e) { if (pendingClaw === null) pendingClaw = v; }
+  clawBusy = false;
+  setTimeout(pumpClaw, ok ? 100 : 700);
+}
+
+function emergencyStop(keepalive) {
+  pendingDrive = null;
+  joyRelease(true);
+  sentL = 0; sentR = 0;
+  Object.assign(cmd, { run: false, left: 0, right: 0 });
+  return fbPatch("/robot/command", { run: false, left: 0, right: 0 }, keepalive).catch(() => {
+    if (!keepalive) toast("STOP not sent! Check the internet.", 3500);
+  });
+}
+
+// ---------- robot status (Server-Sent Events, polling as a fallback) ----------
+let status = {};
+let es = null, esLastMsg = 0, esGotData = false, esErrors = 0, usePolling = false, pollTimer = null, pollBusy = false;
+let dbOkAt = 0, dbFailAt = 0;
+let lastSeenVal = null, robotSeenAt = 0;
+
+function startStatus() {
+  stopStatus();
+  if (usePolling || typeof EventSource === "undefined") { startPolling(); return; }
+  esGotData = false; esErrors = 0; esLastMsg = Date.now();
+  try { es = new EventSource(dbUrl("/robot/status")); } catch (e) { usePolling = true; startPolling(); return; }
+  es.addEventListener("put", (ev) => onFbEvent("put", ev.data));
+  es.addEventListener("patch", (ev) => onFbEvent("patch", ev.data));
+  es.addEventListener("keep-alive", () => { esLastMsg = Date.now(); dbOkAt = Date.now(); });
+  es.addEventListener("cancel", () => { usePolling = true; startStatus(); });
+  es.addEventListener("auth_revoked", () => { usePolling = true; startStatus(); });
+  es.onerror = () => {
+    dbFailAt = Date.now();
+    esErrors++;
+    if (!esGotData && esErrors >= 3) { usePolling = true; startStatus(); }
+  };
+}
+function stopStatus() {
+  if (es) { try { es.close(); } catch (e) {} es = null; }
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+}
+function startPolling() { pollOnce(); pollTimer = setInterval(pollOnce, 700); }
+async function pollOnce() {
+  if (pollBusy) return;
+  pollBusy = true;
+  try { const d = await fbGet("/robot/status"); status = (d && typeof d === "object") ? d : {}; dbOkAt = Date.now(); onStatus(); }
+  catch (e) { dbFailAt = Date.now(); }
+  pollBusy = false;
+}
+function onFbEvent(type, raw) {
+  esLastMsg = Date.now();
+  dbOkAt = Date.now();
+  let msg;
+  try { msg = JSON.parse(raw); } catch (e) { return; }
+  if (!msg || typeof msg.path !== "string") return;
+  esGotData = true;
+  const parts = msg.path.split("/").filter(Boolean);
+  const data = msg.data;
+  if (parts.length === 0) {
+    if (type === "put") status = (data && typeof data === "object") ? data : {};
+    else if (data && typeof data === "object") Object.assign(status, data);
+  } else {
+    let o = status;
+    for (let i = 0; i < parts.length - 1; i++) {
+      if (!o[parts[i]] || typeof o[parts[i]] !== "object") o[parts[i]] = {};
+      o = o[parts[i]];
+    }
+    const k = parts[parts.length - 1];
+    if (type === "patch" && data && typeof data === "object") o[k] = Object.assign(o[k] && typeof o[k] === "object" ? o[k] : {}, data);
+    else if (data === null) delete o[k];
+    else o[k] = data;
+  }
+  onStatus();
+}
+function onStatus() {
+  const ls = status.lastSeen;
+  if (ls !== undefined && ls !== null && typeof ls !== "object") {
+    if (lastSeenVal !== null && ls !== lastSeenVal) robotSeenAt = Date.now();
+    lastSeenVal = ls;
+  }
+  watchChanges();
+  render();
+}
+const robotOnline = () => robotSeenAt > 0 && Date.now() - robotSeenAt < STATUS_ONLINE_MS;
+
+// turn status changes into readable events
+let prev = null, prevOnline = false;
+function watchChanges() {
+  const online = robotOnline();
+  if (online && !prevOnline) logEvent("Robot is online", "g");
+  prevOnline = online;
+  const s = status, p = prev;
+  prev = JSON.parse(JSON.stringify(status));
+  if (!p || !online) return;
+  if (s.mode !== p.mode && s.mode) logEvent("Robot switched to " + (MODE_LABEL[s.mode] || s.mode) + " mode", "c");
+  if (s.running !== p.running && s.mode !== "manual") logEvent(s.running ? "Robot started " + (MODE_LABEL[s.mode] || "") : "Robot stopped", s.running ? "g" : "");
+  if (s.state !== p.state && (s.mode === "obstacle" || s.mode === "grab") && s.state) {
+    const st = String(s.state);
+    const words = { STOP: "Obstacle! Stopping", BACKUP: "Backing up", SCAN_LEFT: "Looking left", SCAN_RIGHT: "Looking right",
+      SCAN_CENTER: "Choosing a side", TURN_OUT: "Turning away from the obstacle", SIDESTEP: "Going around (1st leg)",
+      TURN_PARALLEL: "Turning back toward the line", PASS: "Driving back to the line", LINE_FOLLOW: "Following the line again",
+      GRAB_OPEN: "Opening the claw", APPROACH: "Creeping up to the object", GRABBING: "Grabbing it!", BACK_UP: "Backing up with the object", TURN_TO_DROP: "Turning to the free side",
+      CARRY: "Carrying it away", DROP: "Dropped it", RETREAT: "Backing away", TURN_BACK: "Turning back", RETURN: "Driving back to the line", ALIGN: "Lining up", TURN_ONTO_LINE: "Turning onto the line" };
+    if (words[st]) logEvent(words[st] + (st === "SCAN_CENTER" && num(s.dist && s.dist.l) !== null ? " (left " + s.dist.l + " cm, right " + s.dist.r + " cm)" : ""), st === "STOP" ? "w" : "");
+  }
+  const d = detectedNow(s), pd = detectedNow(p);
+  if (d && !pd) logEvent("Object detected in front: " + (s.dist && s.dist.f) + " cm", "w");
+  if (!d && pd) logEvent("Front is clear again", "g");
+  if (typeof s.claw === "number" && typeof p.claw === "number" && s.claw !== p.claw && (s.claw === 0 || s.claw === 100 || s.claw === cmd.claw)) {
+    logEvent("Claw " + (s.claw === 0 ? "open" : s.claw === 100 ? "closed" : "at " + s.claw + "%"), "");
+  }
+}
+
+// =====================================================================
+//  UI
+// =====================================================================
+const pretty = (s) => s ? String(s).replace(/_/g, " ").toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase()) : "--";
+const num = (v) => (typeof v === "number" && isFinite(v)) ? v : null;
+const MODE_LABEL = { manual: "Manual", line: "Line follow", obstacle: "Obstacle", grab: "Grab & move" };
+const SENS = ["fl", "l", "c", "r", "fr"];
+
+function detectedNow(s) {
+  if (typeof s.detected === "boolean") return s.detected;
+  const f = num(s.dist && s.dist.f);
+  return f !== null && f >= 0 && f < (Number(cfg.detectCm) || 30);
+}
+function distInfo() {
+  const f = num(status.dist && status.dist.f);
+  const th = Number(cfg.detectCm) || 30;
+  if (f === null || f < 0) return { text: "--", cls: "", badge: "NO DATA", detected: false, f: null };
+  const det = f < th;
+  if (f >= 250) return { text: "250+", cls: "ok", badge: "CLEAR", detected: false, f, far: true };
+  return { text: String(f), cls: det ? "bad" : (f < th * 2 ? "warn" : "ok"), badge: det ? "OBJECT DETECTED" : (f < th * 2 ? "CLOSE" : "CLEAR"), detected: det, f };
+}
+function setBadge(el, cls, text) { el.className = "badge" + (cls ? " " + cls : ""); el.textContent = text; }
+
+function linePattern(s) {
+  const on = SENS.map((k) => s[k] === 1 || s[k] === true);
+  const known = SENS.map((k) => s[k] !== undefined);
+  const bits = on.map((v, i) => known[i] ? (v ? "1" : "0") : "-").join("");
+  const [FL, L, C, R, FR] = on;
+  const left = FL || L, right = R || FR;
+  let text;
+  if (!known[2]) text = "No sensor data yet";
+  else if (on.every((v, i) => v || !known[i]) && on.some((v) => v)) text = "All sensors on: crossing or thick mark";
+  else if (!on.some((v) => v)) text = "No sensor sees the line";
+  else if (C && !left && !right) text = "Centred on the line";
+  else if (C && left && !right) text = FL ? "Line curving left (sharp)" : "Line slightly left";
+  else if (C && right && !left) text = FR ? "Line curving right (sharp)" : "Line slightly right";
+  else if (!C && left && !right) text = "Line to the left: turning left";
+  else if (!C && right && !left) text = "Line to the right: turning right";
+  else text = "Line on both sides";
+  return { bits, text };
+}
+
+function buildSummary(online) {
+  if (!robotSeenAt && !lastSeenVal) return "Waiting for the robot to send its first update…";
+  const parts = [];
+  if (!online) parts.push('<span class="x">Robot offline</span> (no update for ' + Math.round((Date.now() - robotSeenAt) / 1000 || 0) + " s). Showing the last values.");
+  const m = status.mode;
+  if (m === "manual") {
+    const moving = cmd.left !== 0 || cmd.right !== 0;
+    parts.push("<em>Manual</em> mode, " + (moving ? (cmd.left > 0 && cmd.right > 0 ? "driving forward" : cmd.left < 0 && cmd.right < 0 ? "reversing" : "turning") : "wheels stopped") + ".");
+  } else if (m) {
+    parts.push("<em>" + MODE_LABEL[m] + "</em> mode, " + (status.running ? "running (" + pretty(status.state).toLowerCase() + ")" : "stopped") + ".");
+  }
+  const d = distInfo();
+  if (d.f !== null) parts.push(d.detected ? '<span class="w">Something is ' + d.f + " cm in front.</span>" : d.far ? "Nothing in front." : "Front clear (" + d.f + " cm).");
+  const lp = linePattern(status.sensors || {});
+  if (status.sensors) parts.push(lp.text + ".");
+  if (typeof status.claw === "number") parts.push("Claw " + (status.claw === 0 ? "open" : status.claw === 100 ? "closed" : status.claw + "% closed") + ".");
+  if (talk.on) parts.push('<span class="x">Your microphone is on</span>, the robot is playing your voice.');
+  if (listen.on) parts.push("Listening to the robot.");
+  return parts.join(" ");
+}
+
+function render() {
+  const online = robotOnline();
+  const d = distInfo();
+  const th = Number(cfg.detectCm) || 30;
+
+  $("#summary").innerHTML = buildSummary(online);
+  $("#ageText").textContent = robotSeenAt ? (online ? "live" : "offline") : "";
+
+  // distance
+  $("#distNum").innerHTML = d.text + "<small>cm</small>";
+  setBadge($("#distBadge"), d.cls, d.badge);
+  $("#distCard").classList.toggle("alert", d.detected && online);
+  const BAR_MAX = 150;
+  const bar = $("#distBar");
+  bar.style.width = (d.f === null ? 0 : Math.min(d.f, BAR_MAX) / BAR_MAX * 100).toFixed(1) + "%";
+  bar.style.background = d.detected ? "var(--bad)" : (d.f !== null && d.f < th * 2 ? "var(--warn)" : "var(--ok)");
+  $("#distMark").style.left = (Math.min(th, BAR_MAX) / BAR_MAX * 100).toFixed(1) + "%";
+  let hint;
+  if (d.f === null) hint = online ? "No reading yet." : "Waiting for the robot…";
+  else if (d.far) hint = "No echo: nothing within about 1.3 m.";
+  else if (d.detected) hint = "Closer than " + th + " cm (the yellow mark). The robot " + (status.mode === "obstacle" ? "will go around it." : status.mode === "line" ? "waits until it is gone." : "will not drive forward.");
+  else hint = "Nothing closer than " + th + " cm (the yellow mark).";
+  $("#distHint").textContent = hint;
+  $("#detText").textContent = typeof status.detected === "boolean" ? (status.detected ? "robot says: detected" : "robot says: clear") : "";
+
+  // line sensors: pin level (HIGH / LOW) and meaning
+  const s = status.sensors || {};
+  const lineHigh = status.lineIsHigh !== false;
+  $("#polText").textContent = "line = " + (lineHigh ? "HIGH" : "LOW") + " pin";
+  $$("#sensors .sensor").forEach((el) => {
+    const v = s[el.dataset.k];
+    const known = v !== undefined;
+    const on = v === 1 || v === true;
+    el.classList.toggle("on", on);
+    el.classList.toggle("na", !known);
+    el.querySelector(".v").textContent = known ? ((on === lineHigh) ? "HIGH" : "LOW") : "--";
+    el.querySelector(".s").textContent = known ? (on ? "on line" : "floor") : "no data";
+  });
+  const lp = linePattern(s);
+  $("#patText").textContent = lp.text;
+  $("#patBits").textContent = lp.bits;
+  $$("#hudLine i").forEach((el) => { const v = s[el.dataset.k]; el.classList.toggle("on", v === 1 || v === true); });
+
+  // scan
+  const dl = num(status.dist && status.dist.l), dr = num(status.dist && status.dist.r);
+  const fmt = (v) => (v === null || v < 0) ? "--" : (v >= 250 ? "250+" : v);
+  $("#scanLv").textContent = fmt(dl);
+  $("#scanRv").textContent = fmt(dr);
+  const both = dl !== null && dr !== null && dl >= 0 && dr >= 0;
+  $("#scanL").classList.toggle("best", both && dl > dr);
+  $("#scanR").classList.toggle("best", both && dr > dl);
+
+  // claw
+  const cl = num(status.claw);
+  $("#clawNow").textContent = cl === null ? "--" : cl + "%";
+  $("#clawWord").textContent = cl === null ? "no claw data" : cl === 0 ? "open" : cl === 100 ? "closed" : "partly closed";
+  $("#clawBar").style.width = (cl === null ? 0 : cl) + "%";
+  $("#clawVal").textContent = cl === null ? (cmd.claw === null ? "--" : cmd.claw + "%") : cl + "%";
+  $("#hudClaw").textContent = cl === null ? "" : "CLAW " + cl + "%";
+
+  // robot
+  $("#kMode").textContent = MODE_LABEL[status.mode] || "--";
+  $("#kState").textContent = pretty(status.state);
+  $("#kRun").textContent = status.running === undefined ? "--" : (status.running ? "Yes" : "No");
+  $("#kWheels").textContent = (cmd.left > 0 ? "+" : "") + cmd.left + " / " + (cmd.right > 0 ? "+" : "") + cmd.right;
+  const rssi = num(status.rssi);
+  const rEl = $("#kRssi");
+  rEl.textContent = rssi === null ? "--" : rssi + " dBm · " + (rssi > -60 ? "strong" : rssi > -72 ? "good" : rssi > -82 ? "weak" : "very weak");
+  rEl.className = rssi === null ? "" : rssi > -72 ? "ok" : rssi > -82 ? "warn" : "bad";
+  $("#kIp").textContent = status.ip || "--";
+  $("#kSeen").textContent = robotSeenAt ? Math.round((Date.now() - robotSeenAt) / 1000) + " s ago" : (typeof status.lastSeen === "number" ? new Date(status.lastSeen).toLocaleString() : "--");
+
+  // HUD
+  $("#hudDist").innerHTML = d.text + " <small>cm</small>";
+  setBadge($("#hudBadge"), d.cls, d.badge);
+  $("#hudMode").textContent = (MODE_LABEL[status.mode] || "--").toUpperCase();
+  $("#hudState").textContent = pretty(status.state);
+  $("#tagListen").classList.toggle("hidden", !listen.on);
+  $("#tagTalk").classList.toggle("hidden", !talk.on);
+
+  renderControls();
+  renderLink();
+  renderConnections();
+}
+
+function displayedRunning() {
+  if (robotOnline() && status.mode === cmd.mode && typeof status.running === "boolean") return status.running;
+  return !!cmd.run;
+}
+function renderControls() {
+  $$("#modes .m").forEach((b) => b.classList.toggle("on", b.dataset.mode === cmd.mode));
+  const manual = cmd.mode === "manual";
+  $("#ctlManual").classList.toggle("hidden", !manual);
+  $("#ctlAuto").classList.toggle("hidden", manual);
+  $("#speedBox").classList.toggle("hidden", !manual);
+  $("#autoInfo").classList.toggle("hidden", manual);
+  let note = "";
+  if (!manual) {
+    const running = displayedRunning();
+    $("#btnRun").classList.toggle("running", running);
+    $("#runText").innerHTML = (running ? "STOP" : "START") + "<small>" + ({ line: "LINE FOLLOW", obstacle: "OBSTACLE MODE", grab: "GRAB MODE" })[cmd.mode] + "</small>";
+    $("#autoState").textContent = pretty(status.state);
+    $("#autoRun").textContent = running ? "yes" : "no";
+  } else {
+    const fwd = (cmd.left + cmd.right) / 2;
+    if (detectedNow(status) && robotOnline() && fwd > 0) note = "Forward blocked: something is in front";
+  }
+  if (!robotOnline() && robotSeenAt) note = note || "Robot offline: commands wait for it";
+  $("#ctlNote").textContent = note;
+  const cl = num(status.claw) !== null ? status.claw : cmd.claw;
+  $("#clawOpen").classList.toggle("on", cl === 0);
+  $("#clawClose").classList.toggle("on", cl === 100);
+}
+function renderLink() {
+  const dot = $("#linkDot"), txt = $("#linkText");
+  const now = Date.now();
+  const dbOk = dbOkAt && now - dbOkAt < 15000 && !(dbFailAt > dbOkAt && now - dbFailAt < 5000);
+  const cmdBad = cmdFailAt > cmdOkAt && now - cmdFailAt < 8000;
+  dot.className = "dot";
+  if (robotOnline() && !cmdBad) { dot.classList.add("ok"); const r = num(status.rssi); txt.textContent = "Online" + (r !== null ? " · " + r + " dBm" : ""); }
+  else if (dbOk && !cmdBad) { dot.classList.add("warn"); txt.textContent = "Robot offline"; }
+  else if (cmdBad) txt.textContent = "Commands failing";
+  else txt.textContent = dbFailAt ? "No connection" : "connecting…";
+}
+function setKv(id, text, cls) { const el = $(id); el.textContent = text; el.className = cls || ""; }
+function renderConnections() {
+  const now = Date.now();
+  const dbOk = dbOkAt && now - dbOkAt < 15000;
+  const dbFailed = dbFailAt > dbOkAt && now - dbFailAt < 15000;
+  setKv("#cDb", dbOk ? (robotOnline() ? "OK · robot online" : "OK · robot offline") : (dbFailed ? "cannot reach" : "connecting…"), dbOk ? (robotOnline() ? "ok" : "warn") : (dbFailed ? "bad" : ""));
+  if (!cfg.viewKey) {
+    setKv("#cVideo", "needs the robot key", "warn"); setKv("#cMic", "needs the robot key", "warn"); setKv("#cClips", "needs the robot key", "warn");
+  } else if (!relayInfo) {
+    setKv("#cVideo", relayErr || "checking…", relayErr ? "bad" : ""); setKv("#cMic", "--", ""); setKv("#cClips", "--", "");
+  } else {
+    const age = relayInfo.lastFrameAgeMs;
+    const vidOk = age !== null && age < 5000;
+    setKv("#cVideo", vidOk ? relayInfo.fps + " fps · " + relayInfo.viewers + " watching" : (age === null ? "no video yet (camera board off?)" : "no new frames for " + Math.round(age / 1000) + " s"), vidOk ? "ok" : "warn");
+    const micAge = relayInfo.lastAudioAgeMs;
+    setKv("#cMic", listen.on ? (listen.bytes > 0 && now - listen.gotAt < 3000 ? "live · " + relayInfo.listeners + " listening" : "waiting for sound…") :
+      (micAge !== null && micAge !== undefined && micAge < 10000 ? "ready (tap LISTEN)" : "no sound from the robot yet"), listen.on ? (listen.bytes > 0 && now - listen.gotAt < 3000 ? "ok" : "warn") : "");
+    setKv("#cClips", clipNames === null ? "--" : clipNames.length ? clipNames.length + " on the SD card" : "none on the robot", clipNames && clipNames.length ? "ok" : "");
+  }
+  setKv("#cTalk", talk.on ? (talk.err ? talk.err : "on · " + talk.sent + " pieces sent" + (talk.dropped ? ", " + talk.dropped + " skipped" : "")) : "off", talk.on ? (talk.err ? "bad" : "ok") : "");
+}
+
+// ---------- mode / start / stop ----------
+$$("#modes .m").forEach((b) => b.addEventListener("click", () => {
+  const m = b.dataset.mode;
+  if (m === cmd.mode) return;
+  buzz();
+  joyRelease(true);
+  pendingDrive = null; sentL = 0; sentR = 0;
+  sendCommand({ mode: m, run: false, left: 0, right: 0 }, "Mode change");
+  logEvent("You chose " + MODE_LABEL[m] + " mode", "c");
+  render();
+}));
+$("#btnRun").addEventListener("click", () => {
+  buzz(25);
+  const next = !displayedRunning();
+  sendCommand({ run: next, left: 0, right: 0 }, next ? "Start" : "Stop");
+  logEvent("You pressed " + (next ? "START" : "STOP") + " (" + MODE_LABEL[cmd.mode] + ")", next ? "g" : "");
+  render();
+});
+$("#btnStop").addEventListener("click", () => { buzz(40); emergencyStop(false); logEvent("You pressed the red STOP", "b"); render(); toast("STOP sent"); });
+
+// ---------- joystick ----------
+const joy = $("#joy"), knob = $("#knob");
+let joyActive = false, joyId = null;
+joy.addEventListener("pointerdown", (e) => {
+  if (cmd.mode !== "manual") return;
+  joyActive = true; joyId = e.pointerId;
+  try { joy.setPointerCapture(e.pointerId); } catch (err) {}
+  joy.classList.add("active");
+  joyMove(e);
+  e.preventDefault();
+});
+joy.addEventListener("pointermove", (e) => { if (joyActive && e.pointerId === joyId) joyMove(e); });
+["pointerup", "pointercancel", "lostpointercapture"].forEach((t) => joy.addEventListener(t, (e) => { if (e.pointerId === joyId) joyRelease(false); }));
+function joyMove(e) {
+  const r = joy.getBoundingClientRect();
+  const R = r.width / 2 - knob.offsetWidth / 2;
+  let dx = (e.clientX - (r.left + r.width / 2)) / R;
+  let dy = ((r.top + r.height / 2) - e.clientY) / R;
+  const m = Math.hypot(dx, dy);
+  if (m > 1) { dx /= m; dy /= m; }
+  knob.style.transform = "translate(" + (dx * R).toFixed(1) + "px," + (-dy * R).toFixed(1) + "px)";   // (centring is done by the CSS "translate" property)
+  const mag = Math.min(1, m);
+  let x = 0, y = 0;
+  if (mag >= DEAD) { const k = (mag - DEAD) / (1 - DEAD) / mag; x = dx * k; y = dy * k; }
+  let l = y + x, rr = y - x;
+  const n = Math.max(1, Math.abs(l), Math.abs(rr));
+  l /= n; rr /= n;
+  const scale = 255 * (Number(cfg.speedPct) || 100) / 100;
+  const L = clamp(Math.round(l * scale / 5) * 5, -255, 255);
+  const Rw = clamp(Math.round(rr * scale / 5) * 5, -255, 255);
+  showOut(L, Rw);
+  setDrive(L, Rw);
+}
+function joyRelease(silent) {
+  if (!joyActive) { knob.style.transform = ""; return; }
+  joyActive = false; joyId = null;
+  joy.classList.remove("active");
+  knob.style.transform = "";
+  showOut(0, 0);
+  if (!silent) setDrive(0, 0);
+}
+function showOut(l, r) {
+  cmd.left = l; cmd.right = r;
+  $("#outL").textContent = (l > 0 ? "+" : "") + l;
+  $("#outR").textContent = (r > 0 ? "+" : "") + r;
+  $("#kWheels").textContent = (l > 0 ? "+" : "") + l + " / " + (r > 0 ? "+" : "") + r;
+  renderControls();
+}
+$("#speed").addEventListener("input", (e) => { cfg.speedPct = Number(e.target.value); $("#speedVal").textContent = cfg.speedPct + "%"; saveCfg(); });
+
+// ---------- claw ----------
+$("#claw").addEventListener("input", (e) => { const v = Number(e.target.value); $("#clawVal").textContent = v + "%"; setClaw(v); });
+$("#claw").addEventListener("change", (e) => logEvent("You moved the claw to " + e.target.value + "%", ""));
+$("#clawOpen").addEventListener("click", () => { buzz(); $("#claw").value = 0; setClaw(0); logEvent("You opened the claw", ""); });
+$("#clawClose").addEventListener("click", () => { buzz(); $("#claw").value = 100; setClaw(100); logEvent("You closed the claw", ""); });
+
+// =====================================================================
+//  RELAY: video, robot microphone, phone microphone, clips, relay numbers
+// =====================================================================
+function relayBase() { return String(cfg.relay || "").trim().replace(/\/+$/, ""); }
+function relayUrl(path, extra) { return relayBase() + path + "?key=" + encodeURIComponent(cfg.viewKey || "") + (extra || ""); }
+
+let relayInfo = null, relayErr = "", clipNames = null, relayBusy = false;
+async function pollRelay() {
+  if (relayBusy || paused || !cfg.viewKey || !relayBase()) return;
+  relayBusy = true;
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), 8000);
+  try {
+    const r = await fetch(relayUrl("/status"), { cache: "no-store", signal: ctl.signal });
+    if (r.status === 401) throw new Error("wrong robot key");
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    relayInfo = await r.json();
+    if (relayErr) logEvent("Relay server reached", "g");
+    relayErr = "";
+  } catch (e) {
+    relayInfo = null;
+    const msg = e.name === "AbortError" ? "waking up / no answer" : e.message;
+    if (msg !== relayErr) logEvent("Relay: " + msg, "w");
+    relayErr = msg;
+  }
+  clearTimeout(t);
+  relayBusy = false;
+}
+async function loadClips() {
+  if (!cfg.viewKey) { clipNames = null; return; }
+  try {
+    const r = await fetch(relayUrl("/clips"), { cache: "no-store" });
+    if (r.status === 404) { clipNames = []; return; }
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const j = await r.json();
+    clipNames = Array.isArray(j) ? j : [];
+  } catch (e) { clipNames = clipNames || null; }
+}
+
+// ---------- camera ----------
+const camImg = $("#camImg"), camMsg = $("#camMsg");
+let camOn = false, camUrlNow = "", camWatch = null, camRetry = null, camShown = false;
+function camUrl() {
+  if (cfg.camSource === "local") {
+    let ip = String(cfg.camIp || "").trim();
+    if (!ip) return "";
+    if (!/^https?:\/\//i.test(ip)) ip = "http://" + ip;
+    ip = ip.replace(/\/+$/, "");
+    if (ip.replace(/^https?:\/\/[^/]+/i, "")) return ip;
+    return /^https?:\/\/[^/]+:\d+$/i.test(ip) ? ip + "/stream" : ip + ":81/stream";
+  }
+  if (!cfg.viewKey || !relayBase()) return "";
+  return relayUrl("/stream");
+}
+function bust(u) { return u + (u.indexOf("?") >= 0 ? "&" : "?") + "_t=" + Date.now(); }
+function showCamMsg(html) { camMsg.innerHTML = html; camMsg.classList.toggle("hidden", !html); }
+function camStart() {
+  camStop();
+  camOn = true;
+  camImg.classList.toggle("rot", !!cfg.camRotate);
+  const u = camUrl();
+  if (!u) {
+    showCamMsg(cfg.camSource === "local"
+      ? "<div><b>No camera IP set</b><br>Enter the camera board's IP in Settings.<br><button onclick='openSettings()'>Open settings</button></div>"
+      : "<div><b>Robot key needed</b><br>Enter the VIEW_KEY in Settings to see the video from anywhere.<br><button onclick='openSettings()'>Open settings</button></div>");
+    return;
+  }
+  camUrlNow = u;
+  camShown = false;
+  showCamMsg("<div>Connecting to the camera…<br><span style='font-size:11px'>" + (cfg.camSource === "local" ? escapeHtml(u) : "through the relay (a sleeping free server can take a minute)") + "</span></div>");
+  camImg.src = bust(u);
+  camWatch = setInterval(() => { if (!camShown && camImg.naturalWidth > 1) { camShown = true; showCamMsg(""); } }, 300);
+}
+function camStop() {
+  camOn = false;
+  clearInterval(camWatch); camWatch = null;
+  clearTimeout(camRetry); camRetry = null;
+  camImg.src = BLANK;
+}
+camImg.addEventListener("load", () => { if (camOn && camImg.src !== BLANK && camImg.naturalWidth > 1) { camShown = true; showCamMsg(""); } });
+camImg.addEventListener("error", () => {
+  if (!camOn || camImg.src === BLANK) return;
+  camShown = false;
+  showCamMsg("<div><b>Camera not reachable</b><br>" + (cfg.camSource === "local" ? "Check the IP and that the phone is on the robot's Wi-Fi." :
+    (relayErr === "wrong robot key" ? "The robot key is wrong. Check it in Settings." : "Is the camera board on? The free relay server may still be waking up.")) + "<br><span style='font-size:11px'>Retrying…</span></div>");
+  camRetry = setTimeout(() => { if (camOn) camImg.src = bust(camUrlNow); }, 3000);
+});
+function setView(v) {
+  cfg.view = v; saveCfg();
+  $$("#viewSeg button").forEach((b) => b.classList.toggle("on", b.dataset.view === v));
+  $("#viewData").classList.toggle("hidden", v !== "data");
+  $("#viewCam").classList.toggle("hidden", v !== "cam");
+  if (v === "cam") camStart(); else camStop();
+}
+$$("#viewSeg button").forEach((b) => b.addEventListener("click", () => { buzz(); setView(b.dataset.view); }));
+
+// ---------- audio context (one for the whole app) ----------
+let actx = null;
+function audioCtx() {
+  if (!actx) { const AC = window.AudioContext || window.webkitAudioContext; actx = new AC(); }
+  if (actx.state === "suspended") actx.resume().catch(() => {});
+  return actx;
+}
+
+// ---------- LISTEN: the robot's microphone ----------
+const listen = { on: false, ctrl: null, playT: 0, bytes: 0, gotAt: 0, carry: null, retry: null, level: 0 };
+async function listenStart() {
+  if (!cfg.viewKey) { toast("Enter the robot key in Settings first"); openSettings(); return; }
+  listen.on = true; listen.bytes = 0; listen.playT = 0;
+  logEvent("Listening to the robot's microphone", "c");
+  audioCtx();
+  renderAudio(); render();
+  listenConnect();
+}
+function listenStop() {
+  if (!listen.on) return;
+  listen.on = false;
+  clearTimeout(listen.retry);
+  if (listen.ctrl) { try { listen.ctrl.abort(); } catch (e) {} listen.ctrl = null; }
+  logEvent("Stopped listening", "");
+  renderAudio(); render();
+}
+async function listenConnect() {
+  if (!listen.on) return;
+  listen.ctrl = new AbortController();
+  listen.carry = null;
+  try {
+    const r = await fetch(relayUrl("/listen.pcm"), { signal: listen.ctrl.signal, cache: "no-store" });
+    if (r.status === 401) { toast("Wrong robot key"); listenStop(); return; }
+    if (!r.ok || !r.body) throw new Error("HTTP " + r.status);
+    const reader = r.body.getReader();
+    while (listen.on) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value && value.length) listenPlay(value);
+    }
+  } catch (e) { if (e.name === "AbortError") return; }
+  if (listen.on) listen.retry = setTimeout(listenConnect, 2000);     // relay restarted / network hiccup
+}
+function listenPlay(bytes) {
+  let b = bytes;
+  if (listen.carry !== null) { const t = new Uint8Array(b.length + 1); t[0] = listen.carry; t.set(b, 1); b = t; listen.carry = null; }
+  if (b.length & 1) { listen.carry = b[b.length - 1]; b = b.subarray(0, b.length - 1); }
+  const n = b.length >> 1;
+  if (!n) return;
+  const dv = new DataView(b.buffer, b.byteOffset, b.length);
+  const ctx = audioCtx();
+  const buf = ctx.createBuffer(1, n, AUDIO_RATE);
+  const ch = buf.getChannelData(0);
+  let peak = 0;
+  for (let i = 0; i < n; i++) { const v = dv.getInt16(i * 2, true) / 32768; ch[i] = v; const a = v < 0 ? -v : v; if (a > peak) peak = a; }
+  listen.level = Math.max(peak, listen.level * 0.6);
+  listen.bytes += b.length; listen.gotAt = Date.now();
+  const src = ctx.createBufferSource();
+  src.buffer = buf;
+  src.connect(ctx.destination);
+  const now = ctx.currentTime;
+  if (listen.playT < now + 0.03 || listen.playT > now + 1.0) listen.playT = now + 0.25;   // start, or catch up to keep the delay low
+  src.start(listen.playT);
+  listen.playT += n / AUDIO_RATE;
+}
+
+// ---------- TALK: the phone's microphone -> the robot's speaker ----------
+const talk = { on: false, stream: null, src: null, proc: null, buf: null, n: 0, acc: 0, accN: 0, frac: 0, queue: [], sending: false, sent: 0, dropped: 0, level: 0, err: "" };
+const TALK_CHUNK = AUDIO_RATE / 4;                    // 0.25 s per upload
+async function talkStart() {
+  if (!cfg.viewKey) { toast("Enter the robot key in Settings first"); openSettings(); return; }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { toast("This phone cannot share its microphone here"); return; }
+  talk.err = "";
+  $("#talkText").textContent = "ASKING…";
+  $("#btnTalk").classList.add("busy");
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+  } catch (e) {
+    $("#btnTalk").classList.remove("busy");
+    toast("Microphone not allowed. Allow it in Android Settings > Apps > Robot Controller > Permissions.", 4500);
+    logEvent("Microphone permission refused", "b");
+    renderAudio();
+    return;
+  }
+  $("#btnTalk").classList.remove("busy");
+  const ctx = audioCtx();
+  talk.stream = stream;
+  talk.src = ctx.createMediaStreamSource(stream);
+  talk.proc = ctx.createScriptProcessor(4096, 1, 1);
+  talk.buf = new Int16Array(TALK_CHUNK); talk.n = 0; talk.acc = 0; talk.accN = 0; talk.frac = 0;
+  talk.sent = 0; talk.dropped = 0; talk.queue = [];
+  const ratio = ctx.sampleRate / AUDIO_RATE;
+  talk.proc.onaudioprocess = (e) => {
+    const x = e.inputBuffer.getChannelData(0);
+    let peak = 0;
+    for (let i = 0; i < x.length; i++) {
+      talk.acc += x[i]; talk.accN++; talk.frac += 1;
+      if (talk.frac >= ratio) {                       // average of the samples in this step = 8 kHz with a simple low-pass
+        talk.frac -= ratio;
+        let v = talk.acc / talk.accN;
+        talk.acc = 0; talk.accN = 0;
+        v = v > 1 ? 1 : v < -1 ? -1 : v;
+        const a = v < 0 ? -v : v; if (a > peak) peak = a;
+        talk.buf[talk.n++] = Math.round(v * 32767);
+        if (talk.n === TALK_CHUNK) { talkQueue(talk.buf.slice(0)); talk.n = 0; }
+      }
+    }
+    talk.level = Math.max(peak, talk.level * 0.6);
+    e.outputBuffer.getChannelData(0).fill(0);
+  };
+  talk.src.connect(talk.proc);
+  talk.proc.connect(ctx.destination);
+  talk.on = true;
+  logEvent("Your microphone is ON: the robot plays your voice", "b");
+  renderAudio(); render();
+}
+function talkStop() {
+  if (!talk.on) return;
+  talk.on = false;
+  try { talk.proc.disconnect(); talk.src.disconnect(); } catch (e) {}
+  if (talk.stream) talk.stream.getTracks().forEach((t) => t.stop());   // really release the microphone
+  if (talk.n > AUDIO_RATE / 20) talkQueue(talk.buf.slice(0, talk.n));  // send the last bit
+  talk.stream = null; talk.src = null; talk.proc = null; talk.n = 0; talk.level = 0;
+  logEvent("Your microphone is OFF", "");
+  renderAudio(); render();
+}
+function talkQueue(pcm) {
+  if (talk.queue.length >= 4) { talk.queue.shift(); talk.dropped++; }   // network too slow: skip old pieces (no growing delay)
+  talk.queue.push(pcm);
+  talkPump();
+}
+async function talkPump() {
+  if (talk.sending || !talk.queue.length) return;
+  talk.sending = true;
+  const pcm = talk.queue.shift();
+  try {
+    const r = await fetch(relayUrl("/talk"), { method: "POST", body: pcm.buffer, headers: { "Content-Type": "application/octet-stream" }, cache: "no-store" });
+    if (r.status === 401) throw new Error("wrong robot key");
+    if (r.status === 404) throw new Error("relay is the old version");
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    talk.sent++; talk.err = "";
+  } catch (e) { talk.err = e.message || "send failed"; }
+  talk.sending = false;
+  talkPump();                                          // keeps the order of the pieces
+}
+
+// ---------- CLIPS ----------
+async function openClips() {
+  if (!cfg.viewKey) { toast("Enter the robot key in Settings first"); openSettings(); return; }
+  $("#clipsSheet").classList.remove("hidden");
+  $("#clipList").innerHTML = "";
+  $("#clipEmpty").classList.remove("hidden");
+  $("#clipEmpty").textContent = "Loading the robot's clips…";
+  await loadClips();
+  renderClips();
+}
+function renderClips() {
+  const list = $("#clipList"), empty = $("#clipEmpty");
+  if (clipNames === null) { list.innerHTML = ""; empty.classList.remove("hidden"); empty.textContent = "Could not load the clips. Check the internet and the robot key."; return; }
+  if (!clipNames.length) {
+    list.innerHTML = ""; empty.classList.remove("hidden");
+    empty.innerHTML = "No clips on the robot yet.<br>Put WAV files in a folder called <b>clips</b> on the camera board's microSD card (for example <b>hello.wav</b>), then restart the camera board.";
+    return;
+  }
+  empty.classList.add("hidden");
+  list.innerHTML = clipNames.map((n) => '<button data-clip="' + escapeHtml(n) + '">' + escapeHtml(n.replace(/[_-]/g, " ")) + "</button>").join("");
+  $$("#clipList button").forEach((b) => b.addEventListener("click", () => playClip(b.dataset.clip)));
+}
+async function playClip(name) {
+  buzz(20);
+  try {
+    const r = await fetch(relayUrl("/say", "&clip=" + encodeURIComponent(name)), { method: "POST", cache: "no-store" });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    toast("Playing “" + name.replace(/[_-]/g, " ") + "” on the robot");
+    logEvent("You played the clip “" + name + "”", "c");
+  } catch (e) { toast("Clip not sent: " + e.message); }
+}
+$("#btnClips").addEventListener("click", openClips);
+$("#btnClipRefresh").addEventListener("click", async () => { $("#clipEmpty").textContent = "Loading…"; await loadClips(); renderClips(); });
+$("#btnClipClose").addEventListener("click", () => $("#clipsSheet").classList.add("hidden"));
+$("#clipsSheet").addEventListener("click", (e) => { if (e.target.id === "clipsSheet") $("#clipsSheet").classList.add("hidden"); });
+
+// ---------- audio buttons ----------
+$("#btnListen").addEventListener("click", () => { buzz(); listen.on ? listenStop() : listenStart(); });
+$("#btnTalk").addEventListener("click", () => { buzz(30); talk.on ? talkStop() : talkStart(); });
+function renderAudio() {
+  $("#btnListen").classList.toggle("on", listen.on);
+  $("#listenText").textContent = listen.on ? (listen.bytes > 0 && Date.now() - listen.gotAt < 3000 ? "LISTENING" : "WAITING…") : "LISTEN";
+  $("#btnTalk").classList.toggle("on", talk.on);
+  if (!$("#btnTalk").classList.contains("busy")) $("#talkText").textContent = talk.on ? "MIC ON" : "MIC OFF";
+}
+setInterval(() => {                                   // level meters
+  $("#listenLv").style.width = (listen.on ? Math.min(100, listen.level * 300) : 0) + "%";
+  $("#talkLv").style.width = (talk.on ? Math.min(100, talk.level * 250) : 0) + "%";
+  listen.level *= 0.85;
+  if (!talk.on) talk.level = 0;
+}, 100);
+
+// =====================================================================
+//  SETTINGS SHEET
+// =====================================================================
+let draftSrc = cfg.camSource;
+function openSettings(first) {
+  $("#setTitle").textContent = first ? "Welcome!" : "Settings";
+  $("#setSub").innerHTML = first ? "Enter the <b>robot key</b> (the VIEW_KEY in Render) to see the video and use the microphones from anywhere. Driving works right away." : "Saved on this phone.";
+  $("#sKey").value = cfg.viewKey === DEFAULT_VIEW_KEY ? "" : cfg.viewKey; $("#sKey").placeholder = "built-in key"; $("#sKey").type = "password"; $("#btnShowKey").textContent = "SHOW";
+  $("#sRelay").value = cfg.relay;
+  $("#sHost").value = cfg.host;
+  $("#sAuth").value = cfg.auth;
+  $("#sCamIp").value = cfg.camIp;
+  $("#sRot").checked = !!cfg.camRotate;
+  $("#sDetect").value = cfg.detectCm;
+  draftSrc = cfg.camSource;
+  renderSrc();
+  $("#testOut").textContent = "";
+  $("#settings").classList.remove("hidden");
+}
+window.openSettings = openSettings;
+function closeSettings() { $("#settings").classList.add("hidden"); if (!cfg.setupDone) { cfg.setupDone = true; saveCfg(); } }
+function renderSrc() {
+  $$("#sCamSrc button").forEach((b) => b.classList.toggle("on", b.dataset.v === draftSrc));
+  $("#fCamIp").classList.toggle("hidden", draftSrc !== "local");
+}
+$$("#sCamSrc button").forEach((b) => b.addEventListener("click", () => { draftSrc = b.dataset.v; renderSrc(); }));
+$("#btnShowKey").addEventListener("click", () => { const k = $("#sKey"); const show = k.type === "password"; k.type = show ? "text" : "password"; $("#btnShowKey").textContent = show ? "HIDE" : "SHOW"; });
+$("#btnSettings").addEventListener("click", () => openSettings(false));
+$("#btnCancel").addEventListener("click", closeSettings);
+$("#settings").addEventListener("click", (e) => { if (e.target.id === "settings") closeSettings(); });
+$("#btnSave").addEventListener("click", () => {
+  const dbChanged = $("#sHost").value.trim() !== cfg.host || $("#sAuth").value.trim() !== cfg.auth;
+  cfg.viewKey = $("#sKey").value.trim() || DEFAULT_VIEW_KEY;
+  cfg.relay = $("#sRelay").value.trim() || DEFAULTS.relay;
+  cfg.host = $("#sHost").value.trim() || DEFAULTS.host;
+  cfg.auth = $("#sAuth").value.trim();
+  cfg.camSource = draftSrc;
+  cfg.camIp = $("#sCamIp").value.trim();
+  cfg.camRotate = $("#sRot").checked;
+  cfg.detectCm = clamp(parseInt($("#sDetect").value, 10) || 30, 5, 200);
+  cfg.setupDone = true;
+  saveCfg();
+  closeSettings();
+  if (dbChanged) { usePolling = false; robotSeenAt = 0; lastSeenVal = null; status = {}; prev = null; startStatus(); syncCommand(); }
+  relayInfo = null; relayErr = ""; pollRelay(); loadClips();
+  if (cfg.view === "cam") camStart();
+  render();
+  toast("Settings saved");
+});
+$("#btnTest").addEventListener("click", async () => {
+  const out = $("#testOut");
+  const saved = Object.assign({}, cfg);
+  cfg.host = $("#sHost").value.trim() || DEFAULTS.host; cfg.auth = $("#sAuth").value.trim();
+  cfg.relay = $("#sRelay").value.trim() || DEFAULTS.relay; cfg.viewKey = $("#sKey").value.trim();
+  out.style.color = "var(--dim)";
+  out.textContent = "Testing…";
+  const lines = [];
+  let bad = false;
+  try { const d = await fbGet("/robot/status"); lines.push("✓ Robot control: OK" + (d ? " (robot mode: " + (d.mode || "?") + ")" : " (no robot status yet)")); }
+  catch (e) { bad = true; lines.push("✗ Robot control: " + (/401|403/.test(e.message) ? "permission denied" : e.name === "AbortError" ? "timeout" : e.message)); }
+  if (!cfg.viewKey) lines.push("• Relay: no robot key entered (video and microphones need it)");
+  else {
+    try {
+      const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 70000);
+      out.textContent = lines.join("\n") + "\nTesting the relay (a sleeping free server can take a minute)…";
+      const r = await fetch(relayUrl("/status"), { cache: "no-store", signal: ctl.signal });
+      clearTimeout(t);
+      if (r.status === 401) throw new Error("wrong robot key");
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const j = await r.json();
+      lines.push("✓ Relay: OK, video " + (j.lastFrameAgeMs !== null && j.lastFrameAgeMs < 5000 ? j.fps + " fps" : "not arriving (camera board off?)") +
+        (j.audioRate ? ", voice ready" : ", old relay without voice: update server.js"));
+    } catch (e) { bad = true; lines.push("✗ Relay: " + (e.name === "AbortError" ? "no answer" : e.message)); }
+  }
+  out.style.color = bad ? "var(--bad)" : "var(--ok)";
+  out.textContent = lines.join("\n");
+  Object.assign(cfg, saved);
+});
+
+// =====================================================================
+//  APP LIFECYCLE (MainActivity calls these; the browser uses visibilitychange)
+// =====================================================================
+let paused = false;
+window.appPaused = function () {
+  if (paused) return;
+  paused = true;
+  if (cmd.mode === "manual" && (joyActive || sentL !== 0 || sentR !== 0 || cmd.left !== 0 || cmd.right !== 0)) {
+    joyRelease(true);
+    pendingDrive = null; sentL = 0; sentR = 0;
+    fbPatch("/robot/command", { left: 0, right: 0 }, true).catch(() => {});
+  }
+  if (talk.on) talkStop();                             // never keep the microphone open in the background
+  if (listen.on) listenStop();
+  camStop();
+  stopStatus();
+};
+window.appResumed = function () {
+  if (!paused) return;
+  paused = false;
+  startStatus();
+  if (cfg.view === "cam") camStart();
+};
+window.handleBack = function () {
+  if (!$("#clipsSheet").classList.contains("hidden")) { $("#clipsSheet").classList.add("hidden"); return true; }
+  if (!$("#settings").classList.contains("hidden")) { closeSettings(); return true; }
+  return false;
+};
+document.addEventListener("visibilitychange", () => { if (document.hidden) window.appPaused(); else window.appResumed(); });
+
+async function syncCommand() {
+  try {
+    const c = await fbGet("/robot/command");
+    if (c && typeof c === "object") {
+      if (c.mode === "line" || c.mode === "obstacle" || c.mode === "manual") cmd.mode = c.mode;
+      cmd.run = !!c.run;
+      if (typeof c.claw === "number") { cmd.claw = c.claw; clawSent = c.claw; $("#claw").value = c.claw; }
+    }
+    if (cmd.mode === "manual" && c && (c.left || c.right)) fbPatch("/robot/command", { left: 0, right: 0 }).catch(() => {});
+    cmd.left = 0; cmd.right = 0;
+    render();
+  } catch (e) {}
+}
+
+// ---------- v2.4: game mode (landscape) ----------
+function switchUi(ui) {
+  try { if (window.AndroidApp && AndroidApp.setUi) AndroidApp.setUi(ui); } catch (e) {}
+  location.href = ui === "game" ? "game.html" : "index.html";
+}
+try { if (window.AndroidApp && AndroidApp.setUi) AndroidApp.setUi("classic"); } catch (e) {}
+$("#btnGame").addEventListener("click", () => {
+  buzz(20);
+  if (talk.on) talkStop();
+  if (listen.on) listenStop();
+  if (cmd.mode === "manual" && (cmd.left || cmd.right)) fbPatch("/robot/command", { left: 0, right: 0 }, true).catch(() => {});
+  switchUi("game");
+});
+
+// ---------- start ----------
+$("#speed").value = cfg.speedPct;
+$("#speedVal").textContent = cfg.speedPct + "%";
+logEvent("App started", "");
+setView("cam");                                      // the app always opens on the camera (DATA is one tap away)
+render();
+startStatus();
+syncCommand();
+pollRelay();
+loadClips();
+setInterval(() => {
+  if (es && Date.now() - esLastMsg > 45000) startStatus();
+  if (!robotOnline() && prevOnline) { prevOnline = false; logEvent("Robot went offline", "b"); }
+  renderAudio();
+  render();
+}, 1000);
+setInterval(pollRelay, 3000);
+setInterval(() => { if (!paused) loadClips(); }, 30000);
+// (no setup screen: the key and the relay are built in)
+</script>
+</body>
+</html>
